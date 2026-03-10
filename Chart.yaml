@@ -1,0 +1,7 @@
+apiVersion: v2
+name: rag-demo
+description: RAG Blueprint deployment with NIM-compatible services for RunAI AI Applications
+type: application
+version: 0.1.0
+appVersion: "2.4.0"
+

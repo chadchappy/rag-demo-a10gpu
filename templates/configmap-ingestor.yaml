@@ -1,0 +1,218 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingestor-service-scripts
+  namespace: {{ .Values.namespace }}
+data:
+  ingestor.py: |
+    #!/usr/bin/env python3
+    """Ingestor: parse docs, chunk, embed via NIM, insert into Milvus."""
+    import json,logging,os,io,re,threading
+    from http.server import HTTPServer,BaseHTTPRequestHandler
+    from urllib.request import Request,urlopen
+    from urllib.error import URLError
+    from urllib.parse import urlparse,parse_qs
+    logging.basicConfig(level=os.environ.get("LOGLEVEL","INFO").upper(),format="%(asctime)s %(levelname)s %(message)s")
+    log=logging.getLogger("ingestor")
+    MILVUS=os.environ.get("APP_VECTORSTORE_URL","http://milvus:19530")
+    EMB_URL=os.environ.get("APP_EMBEDDINGS_SERVERURL","http://nemoretriever-embedding-ms:8000/v1")
+    EMB_MODEL=os.environ.get("APP_EMBEDDINGS_MODELNAME","nvidia/llama-3.2-nv-embedqa-1b-v2")
+    EMB_DIM=int(os.environ.get("APP_EMBEDDINGS_DIMENSIONS","1024"))
+    PORT=int(os.environ.get("INGESTOR_PORT","8082"))
+    DEFAULT_COL=os.environ.get("COLLECTION_NAME","rag_demo")
+    CHUNK_SZ=int(os.environ.get("CHUNK_SIZE","512"))
+    CHUNK_OV=int(os.environ.get("CHUNK_OVERLAP","128"))
+    
+    def mv(path,body=None):
+        url=MILVUS+"/v2/vectordb"+path;d=json.dumps(body or {}).encode()
+        req=Request(url,data=d,headers={"Content-Type":"application/json","Accept":"application/json"})
+        try:
+            with urlopen(req,timeout=30) as r: return json.loads(r.read())
+        except URLError as e:
+            log.error("Milvus %s: %s",path,e);return {"code":1,"message":str(e)}
+    
+    def embed(texts):
+        url=EMB_URL.rstrip("/")
+        if not url.endswith("/embeddings"): url+="/embeddings"
+        if not url.startswith("http"): url="http://"+url
+        all_e=[]
+        for i in range(0,len(texts),16):
+            batch=texts[i:i+16];d=json.dumps({"input":batch,"model":EMB_MODEL}).encode()
+            req=Request(url,data=d,headers={"Content-Type":"application/json"})
+            try:
+                with urlopen(req,timeout=60) as r:
+                    resp=json.loads(r.read())
+                    for item in resp.get("data",[]): all_e.append(item["embedding"])
+            except Exception as e:
+                log.error("Embed batch %d: %s",i,e)
+                for _ in batch: all_e.append([0.0]*EMB_DIM)
+        return all_e
+    
+    def chunk(text):
+        words=text.split()
+        if not words: return []
+        cs=[];st=0
+        while st<len(words):
+            en=st+CHUNK_SZ;c=" ".join(words[st:en])
+            if c.strip(): cs.append(c)
+            if en>=len(words): break
+            st=en-CHUNK_OV
+        return cs
+    
+    def extract(fn,data):
+        ext=os.path.splitext(fn)[1].lower()
+        if ext==".pdf": return extract_pdf(data)
+        return data.decode("utf-8",errors="replace")
+    
+    def extract_pdf(data):
+        try:
+            from pypdf import PdfReader
+            rd=PdfReader(io.BytesIO(data));pages=[]
+            for p in rd.pages:
+                t=p.extract_text()
+                if t: pages.append(t)
+            return "\n\n".join(pages)
+        except ImportError:
+            log.warning("pypdf not installed");return "[PDF parsing unavailable]"
+    
+    def strip(p):
+        if p.startswith("/v1/"): return p[3:]
+        if p=="/v1": return "/"
+        return p
+    
+    def parse_mp(raw,ct):
+        parts=[]
+        try:
+            bnd=ct.split('boundary=')[1].split(';')[0].strip().strip('"');sep=('--'+bnd).encode()
+            for part in raw.split(sep):
+                if b'Content-Disposition' not in part: continue
+                he=part.find(b"\r\n\r\n")
+                if he<0: continue
+                hdr=part[:he].decode("utf-8",errors="replace");body=part[he+4:]
+                if body.endswith(b"\r\n"): body=body[:-2]
+                nm=re.search(r'name="([^"]*)"',hdr);fnm=re.search(r'filename="([^"]*)"',hdr)
+                parts.append((nm.group(1) if nm else "",fnm.group(1) if fnm else None,body))
+        except Exception as e:
+            log.error("Multipart parse: %s",e)
+        return parts
+    
+    def ingest_bg(col,fn,data):
+        try:
+            log.info("Ingesting %s -> %s",fn,col);text=extract(fn,data)
+            if not text or len(text.strip())<10:
+                log.warning("No text from %s",fn);return
+            chunks=chunk(text);log.info("Extracted %d chars, %d chunks from %s",len(text),len(chunks),fn)
+            if not chunks: return
+            vectors=embed(chunks);log.info("Got %d embeddings for %s",len(vectors),fn)
+            rows=[{"vector":v,"source":fn,"text":c} for c,v in zip(chunks,vectors)]
+            total=0
+            for i in range(0,len(rows),50):
+                batch=rows[i:i+50];r=mv("/entities/insert",{"collectionName":col,"data":batch})
+                if r.get("code",0)!=0: log.error("Insert error col=%s: %s",col,r)
+                cnt=r.get("data",{}).get("insertCount",0) if isinstance(r.get("data"),dict) else 0
+                total+=cnt;log.info("Inserted batch %d-%d: %d entities",i,i+len(batch),cnt)
+            log.info("Done ingesting %s: %d total entities",fn,total)
+        except Exception as e:
+            log.error("Ingest error %s: %s",fn,e,exc_info=True)
+    
+    class H(BaseHTTPRequestHandler):
+        def log_message(self,fmt,*a): pass
+        def _j(self,code,obj):
+            b=json.dumps(obj).encode()
+            self.send_response(code);self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(b)));self.end_headers();self.wfile.write(b)
+        def _qs(self):
+            return parse_qs(urlparse(self.path).query)
+        def do_GET(self):
+            p=strip(urlparse(self.path).path.rstrip("/") or "/")
+            log.info("GET %s (original: %s)",p,self.path)
+            if p in ("/health",):
+                self._j(200,{"status":"ready","message":"Ingestor service is healthy"})
+            elif p=="/collections":
+                r=mv("/collections/list",{})
+                cols=[]
+                for nm in r.get("data",[]) or []:
+                    cr=mv("/entities/query",{"collectionName":nm,"filter":"","outputFields":["count(*)"],"limit":1})
+                    ne=cr.get("data",[{}])[0].get("count(*)",0) if cr.get("data") else 0
+                    cols.append({"collection_name":nm,"num_entities":ne,"metadata_schema":[],"collection_info":{}})
+                self._j(200,{"message":"Collections retrieved","total_collections":len(cols),"collections":cols})
+            elif p=="/documents":
+                cn=self._qs().get("collection_name",[DEFAULT_COL])[0]
+                docs=[]
+                try:
+                    qr=mv("/entities/query",{"collectionName":cn,"filter":"","outputFields":["source"],"limit":1000})
+                    seen=set()
+                    for row in qr.get("data") or []:
+                        src=row.get("source","")
+                        if src and src not in seen:
+                            seen.add(src)
+                            docs.append({"document_name":src,"metadata":{},"document_info":{}})
+                except Exception as e:
+                    log.error("List docs error: %s",e)
+                self._j(200,{"message":"Documents listed","collection_name":cn,"documents":docs,"total_documents":len(docs)})
+            else:
+                self._j(404,{"error":"Not found","path":p})
+        def do_POST(self):
+            p=strip(urlparse(self.path).path.rstrip("/") or "/")
+            log.info("POST %s (original: %s)",p,self.path)
+            cl=int(self.headers.get("Content-Length",0))
+            raw=self.rfile.read(cl) if cl>0 else b""
+            ct=self.headers.get("Content-Type","")
+            if p in ("/collection","/collections"):
+                if "json" in ct:
+                    body=json.loads(raw) if raw else {}
+                else:
+                    body={}
+                cn=body.get("collection_name") or body.get("name") or DEFAULT_COL
+                dim=EMB_DIM  # always use our NIM model dimension
+                schema={"autoId":True,"enableDynamicField":True,
+                    "fields":[{"fieldName":"id","dataType":"Int64","isPrimary":True,"autoId":True},
+                        {"fieldName":"vector","dataType":"FloatVector","elementTypeParams":{"dim":str(dim)}},
+                        {"fieldName":"text","dataType":"VarChar","elementTypeParams":{"max_length":"65535"}},
+                        {"fieldName":"source","dataType":"VarChar","elementTypeParams":{"max_length":"512"}}]}
+                r=mv("/collections/create",{"collectionName":cn,"schema":schema})
+                idx=mv("/indexes/create",{"collectionName":cn,
+                    "indexParams":[{"fieldName":"vector","indexName":"vector","metricType":"COSINE"}]})
+                mv("/collections/load",{"collectionName":cn})
+                self._j(200,{"message":"Collection created successfully","collection_name":cn})
+            elif p=="/documents":
+                cn=self._qs().get("collection_name",[None])[0]
+                files=[]
+                if "multipart" in ct:
+                    for name,fname,fdata in parse_mp(raw,ct):
+                        if fname:
+                            files.append((fname,fdata))
+                        elif name=="data" and not cn:
+                            try:
+                                dd=json.loads(fdata.decode("utf-8",errors="replace"))
+                                cn=dd.get("collection_name") or cn
+                                log.info("Parsed data field: collection_name=%s",cn)
+                            except Exception: pass
+                        elif name=="collection_name" and not cn:
+                            cn=fdata.decode("utf-8",errors="replace").strip()
+                if not cn: cn=DEFAULT_COL
+                log.info("Upload: %d file(s) -> %s",len(files),cn)
+                for fname,fdata in files:
+                    t=threading.Thread(target=ingest_bg,args=(cn,fname,fdata),daemon=True)
+                    t.start()
+                self._j(200,{"message":"Upload accepted","collection_name":cn,
+                    "files":[f[0] for f in files],"status":"processing"})
+            else:
+                self._j(404,{"error":"Not found","path":p})
+        def do_DELETE(self):
+            p=strip(urlparse(self.path).path.rstrip("/") or "/")
+            log.info("DELETE %s (original: %s)",p,self.path)
+            cl=int(self.headers.get("Content-Length",0))
+            raw=self.rfile.read(cl) if cl>0 else b""
+            body=json.loads(raw) if raw else {}
+            names=body.get("collection_names",[])
+            ok=[];fail=[]
+            for nm in names:
+                r=mv("/collections/drop",{"collectionName":nm})
+                if r.get("code",0)==0: ok.append(nm)
+                else: fail.append(nm)
+            self._j(200,{"message":"Deleted","successful":ok,"failed":fail,
+                "total_success":len(ok),"total_failed":len(fail)})
+    
+    log.info("Starting ingestor on port %d (dim=%d)",PORT,EMB_DIM)
+    HTTPServer(("0.0.0.0",PORT),H).serve_forever()

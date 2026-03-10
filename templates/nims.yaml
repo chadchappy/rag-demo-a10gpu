@@ -1,0 +1,260 @@
+{{- $ns := .Values.namespace -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nim-llm
+  namespace: {{ $ns }}
+  labels:
+    app: nim-llm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nim-llm
+  template:
+    metadata:
+      labels:
+        app: nim-llm
+    spec:
+      schedulerName: runai-scheduler
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecret }}
+      containers:
+        - name: nim-llm
+          image: nvcr.io/nim/meta/llama-3.1-8b-instruct:1.8.6
+          env:
+            - name: NGC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ngc-api-key
+                  key: NGC_API_KEY
+            - name: NIM_MODEL_PROFILE
+              value: "4f904d571fe60ff24695b5ee2aa42da58cb460787a968f1e8a09f5a7e862728d"
+            - name: NIM_MAX_MODEL_LEN
+              value: "16384"
+          ports:
+            - containerPort: 8000
+          resources:
+            requests:
+              cpu: "2"
+              memory: "16Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "4"
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+          startupProbe:
+            httpGet:
+              path: /v1/health/ready
+              port: 8000
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /v1/health/ready
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /v1/health/live
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          volumeMounts:
+            - name: nim-cache
+              mountPath: /opt/nim/.cache
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: nim-cache
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nim-llm
+  namespace: {{ $ns }}
+spec:
+  selector:
+    app: nim-llm
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nemoretriever-embedding-ms
+  namespace: {{ $ns }}
+  labels:
+    app: nemoretriever-embedding-ms
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nemoretriever-embedding-ms
+  template:
+    metadata:
+      labels:
+        app: nemoretriever-embedding-ms
+      annotations:
+        gpu-fraction: "0.5"
+        gpu-fraction-num-devices: "1"
+    spec:
+      schedulerName: runai-scheduler
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecret }}
+      containers:
+        - name: nemoretriever-embedding-ms
+          image: nvcr.io/nim/nvidia/llama-3.2-nv-embedqa-1b-v2:1.10.1
+          env:
+            - name: NGC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ngc-api-key
+                  key: NGC_API_KEY
+          ports:
+            - containerPort: 8000
+          resources:
+            requests:
+              cpu: "1"
+              memory: "8Gi"
+            limits:
+              cpu: "2"
+              memory: "12Gi"
+          readinessProbe:
+            httpGet:
+              path: /v1/health/ready
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /v1/health/live
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 10
+          volumeMounts:
+            - name: nim-cache
+              mountPath: /opt/nim/.cache
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: nim-cache
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nemoretriever-embedding-ms
+  namespace: {{ $ns }}
+spec:
+  selector:
+    app: nemoretriever-embedding-ms
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nemoretriever-ranking-ms
+  namespace: {{ $ns }}
+  labels:
+    app: nemoretriever-ranking-ms
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nemoretriever-ranking-ms
+  template:
+    metadata:
+      labels:
+        app: nemoretriever-ranking-ms
+      annotations:
+        gpu-fraction: "0.5"
+        gpu-fraction-num-devices: "1"
+    spec:
+      schedulerName: runai-scheduler
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecret }}
+      containers:
+        - name: nemoretriever-ranking-ms
+          image: nvcr.io/nim/nvidia/llama-3.2-nv-rerankqa-1b-v2:1.8.0
+          env:
+            - name: NIM_MODEL_PROFILE
+              value: "f7391ddbcb95b2406853526b8e489fedf20083a2420563ca3e65358ff417b10f"
+            - name: NGC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ngc-api-key
+                  key: NGC_API_KEY
+          ports:
+            - containerPort: 8000
+          resources:
+            requests:
+              cpu: "1"
+              memory: "8Gi"
+            limits:
+              cpu: "2"
+              memory: "12Gi"
+          readinessProbe:
+            httpGet:
+              path: /v1/health/ready
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /v1/health/live
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 10
+          volumeMounts:
+            - name: nim-cache
+              mountPath: /opt/nim/.cache
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: nim-cache
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nemoretriever-ranking-ms
+  namespace: {{ $ns }}
+spec:
+  selector:
+    app: nemoretriever-ranking-ms
+  ports:
+    - port: 8000
+      targetPort: 8000
